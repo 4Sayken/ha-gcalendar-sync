@@ -11,7 +11,7 @@ import uuid
 
 from aiohttp import web
 from homeassistant.components import webhook
-from homeassistant.const import METH_POST
+from aiohttp.hdrs import METH_POST
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.network import NoURLAvailableError
 

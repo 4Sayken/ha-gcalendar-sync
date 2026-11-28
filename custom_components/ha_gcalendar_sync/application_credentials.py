@@ -15,5 +15,6 @@ async def async_get_description_placeholders(hass: HomeAssistant) -> dict[str, s
         "more_info_url": "https://github.com/4Sayken/ha-gcalendar-sync#1-create-a-google-oauth-client",
         "oauth_consent_url": "https://console.cloud.google.com/apis/credentials/consent",
         "oauth_creds_url": "https://console.cloud.google.com/apis/credentials",
+        "redirect_url": "https://my.home-assistant.io/redirect/oauth",
         "calendar_api_url": "https://console.cloud.google.com/apis/library/calendar-json.googleapis.com",
     }

@@ -1,6 +1,6 @@
 {
   "application_credentials": {
-    "description": "HA Gcalendar Sync needs your own Google OAuth client. Follow the [setup guide]({more_info_url}): enable the [Google Calendar API]({calendar_api_url}), set up the [OAuth consent screen]({oauth_consent_url}) and set its publishing status to **In production**, then go to [Credentials]({oauth_creds_url}), choose **Create credentials** > **OAuth client ID** > **Web application**, and add `https://my.home-assistant.io/redirect/oauth` as an authorised redirect URI."
+    "description": "HA Gcalendar Sync needs your own Google OAuth client. Follow the [setup guide]({more_info_url}): enable the [Google Calendar API]({calendar_api_url}), set up the [OAuth consent screen]({oauth_consent_url}) and set its publishing status to **In production**, then go to [Credentials]({oauth_creds_url}), choose **Create credentials** > **OAuth client ID** > **Web application**, and add `{redirect_url}` as an authorised redirect URI."
   },
   "config": {
     "step": {
