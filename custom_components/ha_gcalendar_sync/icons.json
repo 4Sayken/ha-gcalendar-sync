@@ -1,0 +1,14 @@
+{
+  "entity": {
+    "sensor": {
+      "last_sync": {
+        "default": "mdi:calendar-sync"
+      }
+    },
+    "button": {
+      "sync_now": {
+        "default": "mdi:sync"
+      }
+    }
+  }
+}
