@@ -10,8 +10,8 @@ from typing import TYPE_CHECKING
 import uuid
 
 from aiohttp import web
-from homeassistant.components import webhook
 from aiohttp.hdrs import METH_POST
+from homeassistant.components import webhook
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.network import NoURLAvailableError
 
