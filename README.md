@@ -117,8 +117,15 @@ Each pair gets a device with:
 ## Upgrading from 0.1.0
 
 Version 0.1.0 signed in to Google directly. From 0.2.0 it syncs calendars that
-are already in Home Assistant. Pairs set up with 0.1.0 show an error after
-updating: delete them and add them again.
+are already in Home Assistant. To upgrade:
+
+1. Delete any pairs you set up with 0.1.0 (**Settings → Devices & services →
+   HA Gcalendar Sync**).
+2. In HACS, **remove** HA Gcalendar Sync and then download it again, rather
+   than just updating it. Updating can leave 0.1.0's Google sign-in files
+   behind, and Home Assistant then keeps asking for Google application
+   credentials.
+3. Restart Home Assistant and add your pairs again.
 
 ## Troubleshooting
 
