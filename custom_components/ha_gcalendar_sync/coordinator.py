@@ -1,4 +1,4 @@
-"""Runs the sync on a schedule and when Google pushes a change."""
+"""Runs the sync on a schedule and when a calendar changes."""
 
 from __future__ import annotations
 
@@ -6,31 +6,34 @@ import asyncio
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 import logging
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.core import HomeAssistant
-from homeassistant.exceptions import ConfigEntryAuthFailed
+from homeassistant.core import Event, EventStateChangedData, HomeAssistant, callback
 from homeassistant.helpers.debounce import Debouncer
 from homeassistant.helpers.storage import Store
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 from homeassistant.util import dt as dt_util
 
-from .api import GoogleAuthError, GoogleCalendarError
+from .calendars import HaCalendarSide
 from .const import (
-    CONF_CALENDAR_A,
-    CONF_CALENDAR_B,
+    CONF_DAYS_AHEAD,
+    CONF_EXCLUDE,
+    CONF_INCLUDE,
+    CONF_MODE,
+    CONF_PICKED,
     CONF_POLL_MINUTES,
+    CONF_SOURCE,
+    CONF_TAG,
+    CONF_TARGET,
+    CONF_TWO_WAY,
+    DEFAULT_DAYS_AHEAD,
+    DEFAULT_POLL_MINUTES,
     DOMAIN,
-    POLL_MINUTES_WITH_PUSH,
-    POLL_MINUTES_WITHOUT_PUSH,
     REFRESH_COOLDOWN,
     STORAGE_VERSION,
 )
-from .sync import CalendarApi, Filters, SyncEngine, SyncResult, SyncState
-
-if TYPE_CHECKING:
-    from .push import PushManager
+from .sync import MODE_ALL, Selection, SideError, SyncEngine, SyncResult, SyncState, keywords
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -44,35 +47,67 @@ class SyncStats:
     result: SyncResult
 
 
+def selection_from_options(options: dict[str, Any]) -> Selection:
+    return Selection(
+        mode=options.get(CONF_MODE, MODE_ALL),
+        picked=frozenset(options.get(CONF_PICKED, [])),
+        tag=(options.get(CONF_TAG) or "").strip(),
+        include=keywords(options.get(CONF_INCLUDE)),
+        exclude=keywords(options.get(CONF_EXCLUDE)),
+    )
+
+
+def sync_window(options: dict[str, Any]) -> tuple[datetime, datetime]:
+    start = dt_util.start_of_local_day()
+    days = int(options.get(CONF_DAYS_AHEAD) or DEFAULT_DAYS_AHEAD)
+    return start, start + timedelta(days=days)
+
+
 def store_for(hass: HomeAssistant, entry_id: str) -> Store[dict[str, Any]]:
     return Store(hass, STORAGE_VERSION, f"{DOMAIN}.{entry_id}")
 
 
 class GCalSyncCoordinator(DataUpdateCoordinator[SyncStats]):
-    """Owns the saved sync state for one pair of calendars."""
+    """Owns the saved links for one pair of calendars."""
 
     config_entry: GCalSyncConfigEntry
 
-    def __init__(
-        self, hass: HomeAssistant, entry: GCalSyncConfigEntry, apis: dict[str, CalendarApi]
-    ) -> None:
+    def __init__(self, hass: HomeAssistant, entry: GCalSyncConfigEntry) -> None:
         super().__init__(
             hass,
             _LOGGER,
             config_entry=entry,
             name=entry.title,
-            update_interval=timedelta(minutes=POLL_MINUTES_WITHOUT_PUSH),
+            update_interval=timedelta(
+                minutes=float(entry.options.get(CONF_POLL_MINUTES) or DEFAULT_POLL_MINUTES)
+            ),
             request_refresh_debouncer=Debouncer(
                 hass, _LOGGER, cooldown=REFRESH_COOLDOWN, immediate=False
             ),
         )
-        self.apis = apis
-        self.calendars = {"a": entry.data[CONF_CALENDAR_A], "b": entry.data[CONF_CALENDAR_B]}
+        self.sides = {
+            "a": HaCalendarSide(hass, entry.data[CONF_SOURCE]),
+            "b": HaCalendarSide(hass, entry.data[CONF_TARGET]),
+        }
         self.state = SyncState()
-        self.push: PushManager | None = None
-        self.options_snapshot = dict(entry.options)
         self._store = store_for(hass, entry.entry_id)
         self._lock = asyncio.Lock()
+
+    @property
+    def two_way(self) -> bool:
+        return bool(self.config_entry.options.get(CONF_TWO_WAY))
+
+    @property
+    def watched_entities(self) -> list[str]:
+        """Calendars whose changes start a sync straight away."""
+        entities = [self.sides["a"].entity_id]
+        if self.two_way:
+            entities.append(self.sides["b"].entity_id)
+        return entities
+
+    @callback
+    def async_calendar_changed(self, event: Event[EventStateChangedData]) -> None:
+        self.hass.async_create_task(self.async_request_refresh())
 
     async def async_load(self) -> None:
         if data := await self._store.async_load():
@@ -81,27 +116,22 @@ class GCalSyncCoordinator(DataUpdateCoordinator[SyncStats]):
     async def async_save(self) -> None:
         await self._store.async_save(self.state.to_dict())
 
-    def set_poll_interval(self, push_active: bool) -> None:
-        minutes = self.config_entry.options.get(CONF_POLL_MINUTES) or (
-            POLL_MINUTES_WITH_PUSH if push_active else POLL_MINUTES_WITHOUT_PUSH
-        )
-        self.update_interval = timedelta(minutes=float(minutes))
-
     async def _async_update_data(self) -> SyncStats:
+        options = self.config_entry.options
+        start, end = sync_window(options)
         async with self._lock:
             engine = SyncEngine(
                 self.state,
-                self.apis,
-                self.calendars,
-                self.config_entry.unique_id or self.config_entry.entry_id,
-                Filters.from_options(self.config_entry.options),
+                self.sides,
+                selection_from_options(options),
+                two_way=self.two_way,
+                start=start,
+                end=end,
             )
             try:
                 result = await engine.async_run()
-            except GoogleAuthError as err:
-                raise ConfigEntryAuthFailed("Google sign-in has expired") from err
-            except GoogleCalendarError as err:
-                raise UpdateFailed(f"Couldn't sync with Google Calendar: {err}") from err
+            except SideError as err:
+                raise UpdateFailed(str(err)) from err
             finally:
                 await self.async_save()
         if result.created or result.updated or result.deleted:
@@ -112,8 +142,6 @@ class GCalSyncCoordinator(DataUpdateCoordinator[SyncStats]):
                 result.updated,
                 result.deleted,
             )
-        if self.push is not None:
-            await self.push.async_renew()
         return SyncStats(
-            last_sync=dt_util.utcnow(), linked_events=self.state.active_count, result=result
+            last_sync=dt_util.utcnow(), linked_events=self.state.linked_count, result=result
         )

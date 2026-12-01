@@ -2,39 +2,112 @@
 
 from __future__ import annotations
 
-from collections.abc import Generator
-import time
+from datetime import datetime, timedelta
 from typing import Any
-from unittest.mock import AsyncMock, patch
+import uuid
 
-from homeassistant.components.application_credentials import (
-    ClientCredential,
-    async_import_client_credential,
-)
+from homeassistant.components.calendar import CalendarEntity, CalendarEntityFeature, CalendarEvent
 from homeassistant.core import HomeAssistant
 from homeassistant.setup import async_setup_component
+from homeassistant.util import dt as dt_util
 import pytest
-from pytest_homeassistant_custom_component.common import MockConfigEntry
+from pytest_homeassistant_custom_component.common import (
+    MockConfigEntry,
+    setup_test_component_platform,
+)
 
 from custom_components.ha_gcalendar_sync.const import (
-    CONF_CALENDAR_A,
-    CONF_CALENDAR_A_NAME,
-    CONF_CALENDAR_B,
-    CONF_CALENDAR_B_NAME,
-    CONF_SAME_ACCOUNT,
-    CONF_TOKEN,
-    CONF_WEBHOOK_ID,
+    CONF_MODE,
+    CONF_PICKED,
+    CONF_SOURCE,
+    CONF_TARGET,
+    CONF_TWO_WAY,
     DOMAIN,
 )
 
-CLIENT_ID = "1234.apps.googleusercontent.com"
-CLIENT_SECRET = "secret"
+WRITABLE = (
+    CalendarEntityFeature.CREATE_EVENT
+    | CalendarEntityFeature.UPDATE_EVENT
+    | CalendarEntityFeature.DELETE_EVENT
+)
 
-CALENDARS: list[dict[str, Any]] = [
-    {"id": "me@gmail.com", "summary": "me@gmail.com", "primary": True, "accessRole": "owner"},
-    {"id": "family@group.calendar.google.com", "summary": "Family", "accessRole": "writer"},
-    {"id": "holidays@group.v.calendar.google.com", "summary": "Holidays", "accessRole": "reader"},
-]
+
+class MockCalendar(CalendarEntity):
+    """An in-memory calendar entity."""
+
+    _attr_has_entity_name = False
+
+    def __init__(self, name: str, *, writable: bool = True) -> None:
+        self._attr_name = name
+        self._attr_unique_id = name
+        self._attr_supported_features = WRITABLE if writable else CalendarEntityFeature(0)
+        self.events: list[CalendarEvent] = []
+
+    @property
+    def event(self) -> CalendarEvent | None:
+        return None
+
+    def add(self, summary: str, days: float, hours: float = 1, **extra: Any) -> CalendarEvent:
+        start = dt_util.start_of_local_day() + timedelta(days=days, hours=9)
+        event = CalendarEvent(
+            summary=summary,
+            start=start,
+            end=start + timedelta(hours=hours),
+            uid=uuid.uuid4().hex,
+            **extra,
+        )
+        self.events.append(event)
+        return event
+
+    def summaries(self) -> list[str]:
+        return sorted(event.summary for event in self.events)
+
+    async def async_get_events(
+        self, hass: HomeAssistant, start_date: datetime, end_date: datetime
+    ) -> list[CalendarEvent]:
+        return [
+            event
+            for event in self.events
+            if event.start_datetime_local < end_date and event.end_datetime_local > start_date
+        ]
+
+    async def async_create_event(self, **kwargs: Any) -> None:
+        self.events.append(
+            CalendarEvent(
+                summary=kwargs["summary"],
+                start=kwargs["dtstart"],
+                end=kwargs["dtend"],
+                description=kwargs.get("description"),
+                location=kwargs.get("location"),
+                uid=uuid.uuid4().hex,
+            )
+        )
+
+    async def async_update_event(
+        self,
+        uid: str,
+        event: dict[str, Any],
+        recurrence_id: str | None = None,
+        recurrence_range: str | None = None,
+    ) -> None:
+        for index, existing in enumerate(self.events):
+            if existing.uid == uid:
+                self.events[index] = CalendarEvent(
+                    summary=event["summary"],
+                    start=event["dtstart"],
+                    end=event["dtend"],
+                    description=event.get("description"),
+                    location=event.get("location"),
+                    uid=uid,
+                )
+
+    async def async_delete_event(
+        self,
+        uid: str,
+        recurrence_id: str | None = None,
+        recurrence_range: str | None = None,
+    ) -> None:
+        self.events = [event for event in self.events if event.uid != uid]
 
 
 @pytest.fixture(autouse=True)
@@ -43,47 +116,31 @@ def auto_enable_custom_integrations(enable_custom_integrations: None) -> None:
 
 
 @pytest.fixture
-async def setup_credentials(hass: HomeAssistant) -> None:
-    assert await async_setup_component(hass, "application_credentials", {})
-    # Set up before the test HTTP client freezes the router.
-    assert await async_setup_component(hass, "webhook", {})
-    await async_import_client_credential(
-        hass, DOMAIN, ClientCredential(CLIENT_ID, CLIENT_SECRET), "cred"
-    )
+def work() -> MockCalendar:
+    return MockCalendar("Work", writable=False)
 
 
 @pytest.fixture
-def mock_flow_api() -> Generator[AsyncMock]:
-    api = AsyncMock()
-    api.async_list_calendars.return_value = CALENDARS
-    with patch(
-        "custom_components.ha_gcalendar_sync.config_flow.GoogleCalendarApi", return_value=api
-    ):
-        yield api
+def kids() -> MockCalendar:
+    return MockCalendar("Kids")
 
 
-def make_entry(hass: HomeAssistant) -> MockConfigEntry:
+@pytest.fixture
+async def calendars(hass: HomeAssistant, work: MockCalendar, kids: MockCalendar) -> None:
+    """calendar.work (read-only, like a Remote Calendar) and calendar.kids (writable)."""
+    setup_test_component_platform(hass, "calendar", [work, kids])
+    assert await async_setup_component(hass, "calendar", {"calendar": {"platform": "test"}})
+    await hass.async_block_till_done()
+
+
+def make_entry(hass: HomeAssistant, **options: Any) -> MockConfigEntry:
     entry = MockConfigEntry(
         domain=DOMAIN,
-        title="me@gmail.com ↔ Family",
-        unique_id="family@group.calendar.google.com|me@gmail.com",
-        data={
-            "auth_implementation": "cred",
-            CONF_TOKEN: {
-                "access_token": "access",
-                "refresh_token": "refresh",
-                "expires_at": time.time() + 3600,
-                "expires_in": 3600,
-                "token_type": "Bearer",
-            },
-            CONF_SAME_ACCOUNT: True,
-            CONF_CALENDAR_A: "me@gmail.com",
-            CONF_CALENDAR_B: "family@group.calendar.google.com",
-            CONF_CALENDAR_A_NAME: "me@gmail.com",
-            CONF_CALENDAR_B_NAME: "Family",
-            CONF_WEBHOOK_ID: "abc123",
-        },
-        options={},
+        version=2,
+        title="Work → Kids",
+        unique_id="calendar.kids|calendar.work",
+        data={CONF_SOURCE: "calendar.work", CONF_TARGET: "calendar.kids"},
+        options={CONF_TWO_WAY: False, CONF_MODE: "all", CONF_PICKED: [], **options},
     )
     entry.add_to_hass(hass)
     return entry

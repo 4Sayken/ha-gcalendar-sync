@@ -1,266 +1,257 @@
-"""Sync engine tests against an in-memory Google Calendar."""
+"""Sync engine tests against in-memory calendars (no Home Assistant)."""
 
 from __future__ import annotations
 
-from datetime import UTC, datetime, timedelta, timezone
-from typing import Any
+from datetime import UTC, date, datetime, timedelta
 
 import pytest
 
-from custom_components.ha_gcalendar_sync.const import (
-    MARKER_ORIGIN_CAL,
-    MARKER_ORIGIN_ID,
-    MARKER_PAIR,
-)
 from custom_components.ha_gcalendar_sync.sync import (
-    Filters,
+    MODE_SELECTED,
+    Selection,
+    SideError,
     SyncEngine,
     SyncResult,
     SyncState,
-    fingerprint,
 )
 
-from .fake_google import FakeApi, FakeCalendar
+from .fake_calendar import FakeSide
 
-NOW = datetime(2026, 11, 28, 12, 0, tzinfo=UTC)
-BRISBANE = timezone(timedelta(hours=10))
-PAIR = "A|B"
+TODAY = datetime(2026, 12, 1, tzinfo=UTC)
 
 
-def at(days: float, hours: float = 1) -> dict[str, Any]:
-    start = (NOW + timedelta(days=days)).astimezone(BRISBANE)
-    end = start + timedelta(hours=hours)
-    return {"start": {"dateTime": start.isoformat()}, "end": {"dateTime": end.isoformat()}}
+def at(days: float, hours: float = 1) -> tuple[datetime, datetime]:
+    start = TODAY + timedelta(days=days, hours=9)
+    return start, start + timedelta(hours=hours)
 
 
 class Pair:
-    def __init__(self, *, utc_b: bool = False, filters: Filters | None = None) -> None:
-        self.a = FakeCalendar("A")
-        self.b = FakeCalendar("B", utc_times=utc_b)
-        self.api = FakeApi(self.a, self.b)
+    def __init__(
+        self,
+        *,
+        two_way: bool = False,
+        selection: Selection | None = None,
+        **target_flags: bool,
+    ) -> None:
+        self.a = FakeSide("work")
+        self.b = FakeSide("kids", **target_flags)
         self.state = SyncState()
-        self.filters = filters or Filters()
+        self.two_way = two_way
+        self.selection = selection or Selection()
+        self.today = TODAY
 
     async def run(self) -> SyncResult:
         engine = SyncEngine(
             self.state,
-            {"a": self.api, "b": self.api},
-            {"a": "A", "b": "B"},
-            PAIR,
-            self.filters,
-            now=NOW,
+            {"a": self.a, "b": self.b},
+            self.selection,
+            two_way=self.two_way,
+            start=self.today,
+            end=self.today + timedelta(days=60),
         )
         return await engine.async_run()
 
     async def settle(self) -> None:
-        """Run until nothing more is written (echoes are swallowed)."""
+        """Run twice; the second run must change nothing."""
         await self.run()
-        writes = self.api.writes
+        writes = self.a.writes + self.b.writes
         await self.run()
-        assert self.api.writes == writes, "a second run wrote again: echo not detected"
+        assert self.a.writes + self.b.writes == writes, "a second run wrote again"
 
-    def copy_of(self, cal: FakeCalendar, origin_id: str) -> dict[str, Any] | None:
-        for event in cal.live():
-            private = event.get("extendedProperties", {}).get("private", {})
-            if private.get(MARKER_ORIGIN_ID) == origin_id:
-                return event
-        return None
+    def summaries(self, side: FakeSide) -> list[str]:
+        return sorted(e.content.summary for e in side.events.values())
 
 
-@pytest.fixture
-def pair() -> Pair:
-    return Pair()
+async def test_one_way_copies_everything_by_default() -> None:
+    pair = Pair()
+    pair.a.add("Soccer", *at(1), location="Oval")
+    pair.a.add("Dentist", *at(3))
+    pair.b.add("Bedtime story", *at(1))
 
-
-async def test_backfill_copies_current_events_both_ways(pair: Pair) -> None:
-    dentist = pair.a.add(summary="Dentist", location="Clinic", **at(3))
-    pair.a.add(summary="Last month", **at(-30))
-    soccer = pair.b.add(summary="Soccer", **at(1))
-
-    result = await pair.run()
-
-    assert result.created == 2
-    copy = pair.copy_of(pair.b, dentist)
-    assert copy is not None
-    assert copy["summary"] == "Dentist"
-    assert copy["location"] == "Clinic"
-    assert copy["extendedProperties"]["private"] == {
-        MARKER_PAIR: PAIR,
-        MARKER_ORIGIN_CAL: "A",
-        MARKER_ORIGIN_ID: dentist,
-    }
-    assert pair.copy_of(pair.a, soccer)["summary"] == "Soccer"
-    assert len(pair.b.live()) == 2  # the finished event wasn't copied
-    assert len(pair.a.live()) == 3
-
-
-async def test_second_run_writes_nothing(pair: Pair) -> None:
-    pair.a.add(summary="Dentist", **at(3))
-    pair.b.add(summary="Soccer", **at(1))
     await pair.settle()
 
+    assert pair.summaries(pair.b) == ["Bedtime story", "Dentist", "Soccer"]
+    assert pair.b.find("Soccer").content.location == "Oval"
+    # One-way: nothing comes back.
+    assert pair.summaries(pair.a) == ["Dentist", "Soccer"]
 
-async def test_edits_flow_both_ways(pair: Pair) -> None:
-    dentist = pair.a.add(summary="Dentist", **at(3))
+
+async def test_one_way_edits_and_deletes() -> None:
+    pair = Pair()
+    soccer = pair.a.add("Soccer", *at(1))
     await pair.settle()
 
-    pair.a.edit(dentist, summary="Dentist (moved)", **at(4))
+    start, end = at(2)
+    pair.a.edit(soccer.key, summary="Soccer final", start=start, end=end)
     await pair.settle()
-    copy = pair.copy_of(pair.b, dentist)
-    assert copy["summary"] == "Dentist (moved)"
-    assert fingerprint(copy) == fingerprint(pair.a.events[dentist])
+    copy = pair.b.find("Soccer final")
+    assert copy.content.start == start
 
-    pair.b.edit(copy["id"], description="Bring referral")
+    pair.a.remove(soccer.key)
     await pair.settle()
-    assert pair.a.events[dentist]["description"] == "Bring referral"
+    assert pair.b.events == {}
 
 
-async def test_deletes_flow_both_ways(pair: Pair) -> None:
-    dentist = pair.a.add(summary="Dentist", **at(3))
-    soccer = pair.b.add(summary="Soccer", **at(1))
-    await pair.settle()
-    soccer_copy = pair.copy_of(pair.a, soccer)
-
-    pair.a.remove(dentist)
-    await pair.settle()
-    assert pair.copy_of(pair.b, dentist) is None
-
-    # Deleting a copy deletes the original too: it's a two-way sync.
-    pair.a.remove(soccer_copy["id"])
-    await pair.settle()
-    assert pair.b.events[soccer]["status"] == "cancelled"
-    assert pair.state.active_count == 0
-
-
-async def test_conflict_from_calendar_wins(pair: Pair) -> None:
-    dentist = pair.a.add(summary="Dentist", **at(3))
-    await pair.settle()
-    copy_id = pair.copy_of(pair.b, dentist)["id"]
-
-    pair.a.edit(dentist, summary="From A")
-    pair.b.edit(copy_id, summary="From B")
+async def test_one_way_puts_back_edits_and_deletes_made_to_the_copy() -> None:
+    pair = Pair()
+    pair.a.add("Soccer", *at(1))
     await pair.settle()
 
-    assert pair.a.events[dentist]["summary"] == "From A"
-    assert pair.b.events[copy_id]["summary"] == "From A"
+    pair.b.edit(pair.b.find("Soccer").key, summary="Football")
+    await pair.settle()
+    assert pair.summaries(pair.b) == ["Soccer"]
+
+    pair.b.remove(pair.b.find("Soccer").key)
+    await pair.settle()
+    assert pair.summaries(pair.b) == ["Soccer"]
+    assert pair.summaries(pair.a) == ["Soccer"]
 
 
-async def test_filters() -> None:
-    pair = Pair(filters=Filters(exclude=("secret",), skip_private=True, skip_declined=True))
-    keep = pair.a.add(summary="Dentist", **at(3))
-    pair.a.add(summary="Secret party", **at(3))
-    pair.a.add(summary="Payday", visibility="private", **at(3))
-    pair.a.add(
-        summary="Boring meeting",
-        attendees=[{"email": "me@example.com", "self": True, "responseStatus": "declined"}],
-        **at(3),
+async def test_ticked_events_and_whole_series() -> None:
+    pair = Pair()
+    swim = pair.a.add("Swimming", *at(1))
+    pair.a.add_occurrence(swim.uid, "Swimming", *at(8))
+    pair.a.add("Board meeting", *at(2))
+    pair.selection = Selection(mode=MODE_SELECTED, picked=frozenset({swim.uid}))
+
+    await pair.settle()
+    assert pair.summaries(pair.b) == ["Swimming", "Swimming"]
+
+    # Unticking removes the copies.
+    pair.selection = Selection(mode=MODE_SELECTED)
+    await pair.settle()
+    assert pair.b.events == {}
+
+
+async def test_tag_word_is_used_and_stripped_one_way() -> None:
+    pair = Pair(selection=Selection(mode=MODE_SELECTED, tag="#kids"))
+    pair.a.add("Nan's birthday #kids", *at(4))
+    pair.a.add("Haircut", *at(4), description="Bring #Kids along")
+    pair.a.add("Tax deadline", *at(4))
+
+    await pair.settle()
+
+    assert pair.summaries(pair.b) == ["Haircut", "Nan's birthday"]
+    assert pair.b.find("Haircut").content.description == "Bring along"
+
+
+async def test_keyword_filters() -> None:
+    pair = Pair(
+        selection=Selection(mode=MODE_SELECTED, include=("school",), exclude=("cancelled",))
     )
+    pair.a.add("School concert", *at(2))
+    pair.a.add("School run CANCELLED", *at(2))
+    pair.a.add("Gym", *at(2))
     await pair.settle()
-    assert [e["summary"] for e in pair.b.live()] == ["Dentist"]
+    assert pair.summaries(pair.b) == ["School concert"]
 
-    # An original that stops matching the filters loses its copy.
-    pair.a.edit(keep, summary="Secret dentist")
+
+async def test_two_way_copies_both_ways_and_mirrors_deletes() -> None:
+    pair = Pair(two_way=True)
+    soccer = pair.a.add("Soccer", *at(1))
+    pair.b.add("Bedtime story", *at(1))
     await pair.settle()
-    assert pair.b.live() == []
+    assert pair.summaries(pair.a) == ["Bedtime story", "Soccer"]
+    assert pair.summaries(pair.b) == ["Bedtime story", "Soccer"]
 
-
-async def test_include_filter_and_copies_always_sync_back() -> None:
-    pair = Pair(filters=Filters(include=("family",)))
-    pair.a.add(summary="Work thing", **at(2))
-    family = pair.a.add(summary="Family dinner", **at(2))
+    # Editing the copy changes the original.
+    pair.b.edit(pair.b.find("Soccer").key, location="Oval 2")
     await pair.settle()
-    copy = pair.copy_of(pair.b, family)
-    assert [e["summary"] for e in pair.b.live()] == ["Family dinner"]
+    assert pair.a.events[soccer.key].content.location == "Oval 2"
 
-    # Renaming the copy so it no longer matches still syncs back.
-    pair.b.edit(copy["id"], summary="Dinner at Nan's")
+    # Deleting the copy deletes the original.
+    pair.a.remove(pair.a.find("Bedtime story").key)
     await pair.settle()
-    assert pair.a.events[family]["summary"] == "Dinner at Nan's"
+    assert pair.summaries(pair.b) == ["Soccer"]
+    assert pair.summaries(pair.a) == ["Soccer"]
 
 
-async def test_lost_state_relinks_without_duplicates(pair: Pair) -> None:
-    pair.a.add(summary="Dentist", **at(3))
-    pair.b.add(summary="Soccer", **at(1))
+async def test_two_way_conflict_from_calendar_wins() -> None:
+    pair = Pair(two_way=True)
+    pair.b.add("Bedtime story", *at(1))
     await pair.settle()
-    writes = pair.api.writes
+    pair.a.edit(pair.a.find("Bedtime story").key, summary="From work calendar")
+    pair.b.edit(pair.b.find("Bedtime story").key, summary="From kids calendar")
+    await pair.settle()
+    assert pair.summaries(pair.a) == ["From work calendar"]
+    assert pair.summaries(pair.b) == ["From work calendar"]
+
+
+async def test_lost_state_doesnt_duplicate() -> None:
+    pair = Pair(two_way=True)
+    pair.a.add("Soccer", *at(1))
+    pair.b.add("Bedtime story", *at(1))
+    await pair.settle()
+    writes = pair.a.writes + pair.b.writes
 
     pair.state = SyncState()
-    await pair.run()
-
-    assert pair.api.writes == writes
-    assert len(pair.a.live()) == 2
-    assert len(pair.b.live()) == 2
-    assert pair.state.active_count == 2
-
-
-async def test_recurring_series_and_occurrences(pair: Pair) -> None:
-    gym = pair.a.add(
-        summary="Gym",
-        recurrence=["RRULE:FREQ=WEEKLY;BYDAY=TU"],
-        start={"dateTime": "2026-12-01T06:00:00+10:00", "timeZone": "Australia/Brisbane"},
-        end={"dateTime": "2026-12-01T07:00:00+10:00", "timeZone": "Australia/Brisbane"},
-    )
-    await pair.settle()
-    copy = pair.copy_of(pair.b, gym)
-    assert copy["recurrence"] == ["RRULE:FREQ=WEEKLY;BYDAY=TU"]
-
-    moved = pair.a.add_occurrence(
-        gym,
-        "20261208T060000Z",
-        summary="Gym (late)",
-        start={"dateTime": "2026-12-08T18:00:00+10:00", "timeZone": "Australia/Brisbane"},
-        end={"dateTime": "2026-12-08T19:00:00+10:00", "timeZone": "Australia/Brisbane"},
-    )
-    await pair.settle()
-    copied_occurrence = pair.b.events[f"{copy['id']}_20261208T060000Z"]
-    assert copied_occurrence["summary"] == "Gym (late)"
-
-    pair.a.remove(moved)
-    await pair.settle()
-    assert pair.b.events[f"{copy['id']}_20261208T060000Z"]["status"] == "cancelled"
-
-    pair.a.remove(gym)
-    await pair.settle()
-    assert pair.copy_of(pair.b, gym) is None
-
-
-async def test_finished_series_not_backfilled(pair: Pair) -> None:
-    pair.a.add(summary="Old class", recurrence=["RRULE:FREQ=WEEKLY;UNTIL=20250101"], **at(-700))
-    await pair.settle()
-    assert pair.b.live() == []
-
-
-async def test_expired_sync_token_mirrors_deletes_missed(pair: Pair) -> None:
-    dentist = pair.a.add(summary="Dentist", **at(3))
     await pair.settle()
 
-    pair.a.remove(dentist)
-    pair.a.expire_token = True
+    assert pair.a.writes + pair.b.writes == writes
+    assert len(pair.a.events) == 2
+    assert len(pair.b.events) == 2
+
+
+async def test_target_without_updates_replaces_the_copy() -> None:
+    pair = Pair(update=False)
+    soccer = pair.a.add("Soccer", *at(1))
+    await pair.settle()
+    pair.a.edit(soccer.key, summary="Soccer (moved)")
+    await pair.settle()
+    assert pair.summaries(pair.b) == ["Soccer (moved)"]
+
+
+async def test_read_only_target_reports_errors() -> None:
+    pair = Pair(create=False, update=False, delete=False)
+    pair.a.add("Soccer", *at(1))
     result = await pair.run()
+    assert result.errors == 1
+    assert pair.b.events == {}
 
-    assert "a" in result.full_sync
-    assert pair.copy_of(pair.b, dentist) is None
+
+async def test_slow_calendar_isnt_given_duplicates() -> None:
+    pair = Pair()
+    pair.a.add("Soccer", *at(1))
+    await pair.run()
+    hidden = dict(pair.b.events)
+    pair.b.events.clear()  # the new copy hasn't shown up yet
+    await pair.run()
+    pair.b.events.update(hidden)
     await pair.settle()
+    assert pair.summaries(pair.b) == ["Soccer"]
 
 
-async def test_other_time_zone_formatting_is_not_a_change() -> None:
-    pair = Pair(utc_b=True)
-    dentist = pair.a.add(summary="Dentist", **at(3))
+async def test_calendar_that_returns_nothing_changes_nothing() -> None:
+    pair = Pair()
+    pair.a.add("Soccer", *at(1))
+    pair.a.add("Dentist", *at(2))
     await pair.settle()
-    copy = pair.copy_of(pair.b, dentist)
-    assert copy["start"]["dateTime"].endswith("+00:00")
-    assert pair.state.active_count == 1
+    pair.a.broken = True
+    with pytest.raises(SideError):
+        await pair.run()
+    assert pair.summaries(pair.b) == ["Dentist", "Soccer"]
 
 
-async def test_unsupported_event_types_are_skipped(pair: Pair) -> None:
-    pair.a.add(summary="Out of office", eventType="outOfOffice", **at(2))
+async def test_finished_events_are_forgotten_not_deleted() -> None:
+    pair = Pair()
+    pair.a.add("Soccer", *at(1))
     await pair.settle()
-    assert pair.b.live() == []
+    pair.today = TODAY + timedelta(days=5)
+    await pair.settle()
+    assert pair.state.links == []
+    assert pair.summaries(pair.b) == ["Soccer"]
+
+
+async def test_all_day_events() -> None:
+    pair = Pair()
+    pair.a.add("School holidays", date(2026, 12, 12), date(2026, 12, 20))
+    await pair.settle()
+    copy = pair.b.find("School holidays")
+    assert copy.content.start == date(2026, 12, 12)
 
 
 async def test_state_round_trips() -> None:
     pair = Pair()
-    pair.a.add(summary="Dentist", **at(3))
+    pair.a.add("Soccer", *at(1))
     await pair.settle()
-    restored = SyncState.from_dict(pair.state.to_dict())
-    assert restored.to_dict() == pair.state.to_dict()
+    assert SyncState.from_dict(pair.state.to_dict()) == pair.state

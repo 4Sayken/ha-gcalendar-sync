@@ -1,14 +1,13 @@
 {
   "domain": "ha_gcalendar_sync",
   "name": "HA Gcalendar Sync",
-  "after_dependencies": ["cloud"],
   "codeowners": ["@4Sayken"],
   "config_flow": true,
-  "dependencies": ["application_credentials", "webhook"],
+  "dependencies": ["calendar"],
   "documentation": "https://github.com/4Sayken/ha-gcalendar-sync",
   "integration_type": "service",
-  "iot_class": "cloud_push",
+  "iot_class": "calculated",
   "issue_tracker": "https://github.com/4Sayken/ha-gcalendar-sync/issues",
   "requirements": [],
-  "version": "0.1.0"
+  "version": "0.2.0"
 }

@@ -33,10 +33,9 @@ class LastSyncSensor(GCalSyncEntity, SensorEntity):
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
-        push = self.coordinator.push
         attrs: dict[str, Any] = {
-            "linked_events": self.coordinator.state.active_count,
-            "push_notifications": "on" if push is not None and push.active else "off",
+            "linked_events": self.coordinator.state.linked_count,
+            "direction": "two-way" if self.coordinator.two_way else "one-way",
         }
         if data := self.coordinator.data:
             attrs.update(

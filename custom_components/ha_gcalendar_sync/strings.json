@@ -1,84 +1,100 @@
 {
-  "application_credentials": {
-    "description": "HA Gcalendar Sync needs your own Google OAuth client. Follow the [setup guide]({more_info_url}): enable the [Google Calendar API]({calendar_api_url}), set up the [OAuth consent screen]({oauth_consent_url}) and set its publishing status to **In production**, then go to [Credentials]({oauth_creds_url}), choose **Create credentials** > **OAuth client ID** > **Web application**, and add `{redirect_url}` as an authorised redirect URI."
-  },
   "config": {
     "step": {
-      "pick_implementation": {
-        "title": "Pick authentication method"
-      },
-      "reauth_confirm": {
-        "title": "Sign in to Google again",
-        "description": "Google needs you to sign in again so this pair keeps syncing. You'll sign in to the account with the 'from' calendar first, then choose the account with the 'to' calendar."
-      },
-      "second_account": {
-        "title": "Account for the 'to' calendar",
-        "description": "You're signed in to the account with the calendar to sync from. Which Google account has the calendar to sync to?",
-        "menu_options": {
-          "same_account": "The same Google account",
-          "other_account": "Sign in to a different Google account"
-        }
-      },
-      "calendars": {
+      "user": {
         "title": "Choose calendars",
-        "description": "Choose the calendar to sync from and the calendar to sync to. Changes go both ways. If an event changes in both calendars at once, the 'from' calendar's version wins. Events that haven't finished yet are copied straight away.",
+        "description": "Choose the calendar to copy events from and the calendar to copy them to. **Sync to** only lists calendars Home Assistant can add events to, such as a Local Calendar.",
         "data": {
-          "calendar_a": "Sync from",
-          "calendar_b": "Sync to"
-        }
-      },
-      "filters": {
-        "title": "Filters",
-        "description": "Choose which events get copied. Leave the keyword boxes blank to copy everything.",
-        "data": {
-          "include_keywords": "Only copy events whose title contains",
-          "exclude_keywords": "Don't copy events whose title contains",
-          "skip_private": "Skip private events",
-          "skip_declined": "Skip events you've declined"
+          "source": "Sync from",
+          "target": "Sync to",
+          "two_way": "Two-way sync"
         },
         "data_description": {
+          "two_way": "Also copy new events and changes from the 'to' calendar back to the 'from' calendar. Deleting a copy deletes the original. If an event changes in both at once, the 'from' calendar wins."
+        }
+      },
+      "what": {
+        "title": "Choose what to sync",
+        "description": "Choose which events from the 'from' calendar get copied.",
+        "data": {
+          "mode": "Which events",
+          "tag": "Tag word",
+          "include_keywords": "Also copy events whose title contains",
+          "exclude_keywords": "Never copy events whose title contains",
+          "days_ahead": "Days ahead to sync"
+        },
+        "data_description": {
+          "tag": "Put this word in an event's title or description to have it copied. One-way sync removes the tag from the copy. Leave blank to turn off.",
           "include_keywords": "Separate words with commas. Case doesn't matter.",
-          "exclude_keywords": "Separate words with commas. Case doesn't matter."
+          "exclude_keywords": "Separate words with commas. These win over everything else.",
+          "days_ahead": "Events from today up to this many days ahead are kept in sync."
+        }
+      },
+      "pick": {
+        "title": "Tick events to copy",
+        "description": "Ticking a repeating event copies every occurrence. You can change this later: open the integration and choose **Configure** > **Choose events**.",
+        "data": {
+          "picked": "Upcoming events"
         }
       }
     },
     "error": {
-      "same_calendar": "Choose two different calendars."
+      "same_calendar": "Choose two different calendars.",
+      "target_read_only": "Home Assistant can't add events to this calendar. Choose a Local Calendar, or another calendar you can add events to from Home Assistant.",
+      "source_read_only": "Two-way sync needs a 'from' calendar that Home Assistant can add events to. Calendars added by link (Remote Calendar) are read-only."
     },
     "abort": {
-      "already_configured": "These two calendars are already being synced.",
-      "cannot_connect": "Couldn't connect to Google Calendar. Check that the Google Calendar API is enabled for your OAuth client, then try again.",
-      "no_calendars": "This Google account has no calendars you can edit.",
-      "wrong_account": "This pair's calendars aren't in the account you signed in to. Sign in with the same Google accounts you used at setup.",
-      "reauth_successful": "Signed in again. Syncing will carry on.",
-      "missing_credentials": "Add your Google OAuth client under Application credentials first.",
-      "missing_configuration": "Add your Google OAuth client under Application credentials first.",
-      "authorize_url_timeout": "Timed out generating the Google sign-in link.",
-      "no_url_available": "No Home Assistant URL is available for the Google sign-in to return to.",
-      "oauth_error": "Google returned invalid sign-in data.",
-      "oauth_failed": "Couldn't get a token from Google.",
-      "oauth_timeout": "Timed out waiting for Google's token.",
-      "oauth_unauthorized": "Google rejected the sign-in.",
-      "user_rejected_authorize": "Google sign-in was cancelled."
+      "already_configured": "These two calendars are already synced with each other."
     }
   },
   "options": {
     "step": {
       "init": {
-        "title": "Sync options",
-        "description": "Changing the filters re-checks every event in both calendars on the next sync.",
+        "title": "HA Gcalendar Sync",
+        "menu_options": {
+          "pick": "Choose events",
+          "settings": "Settings"
+        }
+      },
+      "pick": {
+        "title": "Tick events to copy",
+        "description": "Ticking a repeating event copies every occurrence. Ticks only count when **Which events** is set to **Only events I choose**.",
         "data": {
-          "include_keywords": "Only copy events whose title contains",
-          "exclude_keywords": "Don't copy events whose title contains",
-          "skip_private": "Skip private events",
-          "skip_declined": "Skip events you've declined",
-          "poll_minutes": "Check Google every"
+          "picked": "Upcoming events"
+        }
+      },
+      "settings": {
+        "title": "Settings",
+        "data": {
+          "two_way": "Two-way sync",
+          "mode": "Which events",
+          "tag": "Tag word",
+          "include_keywords": "Also copy events whose title contains",
+          "exclude_keywords": "Never copy events whose title contains",
+          "days_ahead": "Days ahead to sync",
+          "poll_minutes": "Check every"
         },
         "data_description": {
+          "two_way": "Also copy new events and changes from the 'to' calendar back to the 'from' calendar. Deleting a copy deletes the original.",
+          "tag": "Put this word in an event's title or description to have it copied. Leave blank to turn off.",
           "include_keywords": "Separate words with commas. Case doesn't matter.",
-          "exclude_keywords": "Separate words with commas. Case doesn't matter.",
-          "poll_minutes": "A backup check for anything a push notification missed. Leave blank for automatic: every 15 minutes with push notifications, every 5 without."
+          "exclude_keywords": "Separate words with commas. These win over everything else.",
+          "poll_minutes": "How often to look for changes. A change to the 'from' calendar's current event is also picked up straight away."
         }
+      }
+    },
+    "error": {
+      "source_read_only": "Two-way sync needs a 'from' calendar that Home Assistant can add events to. Calendars added by link (Remote Calendar) are read-only."
+    },
+    "abort": {
+      "no_events": "There are no upcoming events in the 'from' calendar to choose from."
+    }
+  },
+  "selector": {
+    "mode": {
+      "options": {
+        "all": "All events",
+        "selected": "Only events I choose (ticked, tagged or matching a word below)"
       }
     }
   },
