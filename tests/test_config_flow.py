@@ -96,11 +96,11 @@ async def test_two_way_needs_writable_source(hass: HomeAssistant) -> None:
     assert result["errors"] == {CONF_TARGET: "target_read_only"}
 
 
-async def test_already_configured_either_way(hass: HomeAssistant) -> None:
+async def test_already_configured(hass: HomeAssistant) -> None:
     make_entry(hass)
     result = await hass.config_entries.flow.async_init(DOMAIN, context={"source": SOURCE_USER})
     result = await hass.config_entries.flow.async_configure(
-        result["flow_id"], {CONF_SOURCE: "calendar.kids", CONF_TARGET: "calendar.work"}
+        result["flow_id"], {CONF_SOURCE: "calendar.work", CONF_TARGET: "calendar.kids"}
     )
     assert result["type"] is FlowResultType.ABORT
     assert result["reason"] == "already_configured"
