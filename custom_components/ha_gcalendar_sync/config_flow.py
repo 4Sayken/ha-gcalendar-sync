@@ -1,17 +1,17 @@
-"""Config flow: sign in, pick the two calendars, set filters."""
+"""Config flow: pick two calendars, then choose which events to sync."""
 
 from __future__ import annotations
 
-import logging
+from datetime import datetime
 from typing import Any
 
-from homeassistant.components import webhook
-from homeassistant.config_entries import SOURCE_REAUTH, ConfigEntry, ConfigFlowResult, OptionsFlow
-from homeassistant.core import callback
-from homeassistant.helpers import config_entry_oauth2_flow
-from homeassistant.helpers.aiohttp_client import async_get_clientsession
+from homeassistant.components.calendar import CalendarEntityFeature
+from homeassistant.config_entries import ConfigEntry, ConfigFlow, ConfigFlowResult, OptionsFlow
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.selector import (
     BooleanSelector,
+    EntitySelector,
+    EntitySelectorConfig,
     NumberSelector,
     NumberSelectorConfig,
     NumberSelectorMode,
@@ -21,224 +21,242 @@ from homeassistant.helpers.selector import (
     SelectSelectorMode,
     TextSelector,
 )
+from homeassistant.util import dt as dt_util
 import voluptuous as vol
 
-from .api import GoogleCalendarApi, GoogleCalendarError, StaticTokenProvider
+from .calendars import HaCalendarSide, calendar_features, calendar_name
 from .const import (
-    CONF_CALENDAR_A,
-    CONF_CALENDAR_A_NAME,
-    CONF_CALENDAR_B,
-    CONF_CALENDAR_B_NAME,
+    CONF_DAYS_AHEAD,
     CONF_EXCLUDE,
     CONF_INCLUDE,
+    CONF_MODE,
+    CONF_PICKED,
     CONF_POLL_MINUTES,
-    CONF_SAME_ACCOUNT,
-    CONF_SKIP_DECLINED,
-    CONF_SKIP_PRIVATE,
-    CONF_TOKEN,
-    CONF_TOKEN_B,
-    CONF_WEBHOOK_ID,
-    DEFAULT_SKIP_DECLINED,
-    DEFAULT_SKIP_PRIVATE,
+    CONF_SOURCE,
+    CONF_TAG,
+    CONF_TARGET,
+    CONF_TWO_WAY,
+    DEFAULT_DAYS_AHEAD,
+    DEFAULT_POLL_MINUTES,
+    DEFAULT_TAG,
     DOMAIN,
-    SCOPES,
+    MAX_PICK_OPTIONS,
 )
+from .coordinator import sync_window
+from .sync import MODE_ALL, MODE_SELECTED, Ev, SideError
 
-WRITABLE = ("owner", "writer")
-
-
-def _calendar_name(calendar: dict[str, Any]) -> str:
-    return calendar.get("summaryOverride") or calendar.get("summary") or calendar["id"]
+CREATE = CalendarEntityFeature.CREATE_EVENT
 
 
-def _filter_schema(with_poll: bool) -> vol.Schema:
-    fields: dict[Any, Any] = {
-        vol.Optional(CONF_INCLUDE, default=""): TextSelector(),
-        vol.Optional(CONF_EXCLUDE, default=""): TextSelector(),
-        vol.Optional(CONF_SKIP_PRIVATE, default=DEFAULT_SKIP_PRIVATE): BooleanSelector(),
-        vol.Optional(CONF_SKIP_DECLINED, default=DEFAULT_SKIP_DECLINED): BooleanSelector(),
-    }
-    if with_poll:
-        fields[vol.Optional(CONF_POLL_MINUTES)] = NumberSelector(
-            NumberSelectorConfig(
-                min=1, max=60, step=1, mode=NumberSelectorMode.BOX, unit_of_measurement="min"
+def _when(event: Ev) -> str:
+    start = event.content.start
+    if isinstance(start, datetime):
+        local = dt_util.as_local(start)
+        hour = local.hour % 12 or 12
+        suffix = "am" if local.hour < 12 else "pm"
+        return f"{local:%a} {local.day} {local:%b}, {hour}:{local:%M} {suffix}"
+    return f"{start:%a} {start.day} {start:%b} (all day)"
+
+
+async def async_pick_options(
+    hass: HomeAssistant, source: str, options: dict[str, Any]
+) -> list[SelectOptionDict]:
+    """Upcoming events in the source calendar, one entry per repeating series."""
+    start, end = sync_window(options)
+    try:
+        events = await HaCalendarSide(hass, source).async_list(start, end)
+    except SideError:
+        return []
+    series: dict[str, list[Ev]] = {}
+    for event in sorted(events, key=lambda e: (str(e.content.start), e.content.summary)):
+        series.setdefault(event.series, []).append(event)
+    choices = []
+    for key, occurrences in list(series.items())[:MAX_PICK_OPTIONS]:
+        first = occurrences[0]
+        label = f"{_when(first)} · {first.content.summary or '(no title)'}"
+        if len(occurrences) > 1:
+            label += f" · repeats ({len(occurrences)} upcoming)"
+        choices.append(SelectOptionDict(value=key, label=label))
+    return choices
+
+
+def _pick_schema(choices: list[SelectOptionDict]) -> vol.Schema:
+    return vol.Schema(
+        {
+            vol.Optional(CONF_PICKED, default=[]): SelectSelector(
+                SelectSelectorConfig(options=choices, multiple=True, mode=SelectSelectorMode.LIST)
             )
-        )
-    return vol.Schema(fields)
+        }
+    )
 
 
-class OAuth2FlowHandler(config_entry_oauth2_flow.AbstractOAuth2FlowHandler, domain=DOMAIN):
-    """Sign in to one or two Google accounts and choose a pair of calendars."""
+def _what_schema() -> vol.Schema:
+    return vol.Schema(
+        {
+            vol.Required(CONF_MODE, default=MODE_SELECTED): SelectSelector(
+                SelectSelectorConfig(
+                    options=[MODE_ALL, MODE_SELECTED],
+                    translation_key=CONF_MODE,
+                    mode=SelectSelectorMode.LIST,
+                )
+            ),
+            vol.Optional(CONF_TAG, default=DEFAULT_TAG): TextSelector(),
+            vol.Optional(CONF_INCLUDE, default=""): TextSelector(),
+            vol.Optional(CONF_EXCLUDE, default=""): TextSelector(),
+            vol.Optional(CONF_DAYS_AHEAD, default=DEFAULT_DAYS_AHEAD): NumberSelector(
+                NumberSelectorConfig(
+                    min=1, max=365, step=1, mode=NumberSelectorMode.BOX, unit_of_measurement="days"
+                )
+            ),
+        }
+    )
 
-    DOMAIN = DOMAIN
-    VERSION = 1
+
+def _two_way_error(hass: HomeAssistant, source: str, two_way: bool) -> str | None:
+    if two_way and not calendar_features(hass, source) & CREATE:
+        return "source_read_only"
+    return None
+
+
+class GCalSyncConfigFlow(ConfigFlow, domain=DOMAIN):
+    """Choose the calendars, the direction, and the events to sync."""
+
+    VERSION = 2
 
     def __init__(self) -> None:
-        super().__init__()
-        self._side = "a"
-        self._same_account = False
-        self._implementation: str | None = None
-        self._tokens: dict[str, dict[str, Any]] = {}
-        self._calendars: dict[str, list[dict[str, Any]]] = {}
         self._data: dict[str, Any] = {}
-
-    @property
-    def logger(self) -> logging.Logger:
-        return logging.getLogger(__name__)
-
-    @property
-    def extra_authorize_data(self) -> dict[str, Any]:
-        # offline + consent makes Google always return a refresh token.
-        return {"scope": " ".join(SCOPES), "access_type": "offline", "prompt": "consent"}
+        self._options: dict[str, Any] = {}
 
     @staticmethod
     @callback
     def async_get_options_flow(config_entry: ConfigEntry) -> OptionsFlow:
         return GCalSyncOptionsFlow()
 
-    async def async_step_reauth(self, entry_data: dict[str, Any]) -> ConfigFlowResult:
-        return await self.async_step_reauth_confirm()
+    async def async_step_user(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
+        errors: dict[str, str] = {}
+        if user_input is not None:
+            source, target = user_input[CONF_SOURCE], user_input[CONF_TARGET]
+            two_way = user_input.get(CONF_TWO_WAY, False)
+            if source == target:
+                errors["base"] = "same_calendar"
+            elif not calendar_features(self.hass, target) & CREATE:
+                errors[CONF_TARGET] = "target_read_only"
+            elif error := _two_way_error(self.hass, source, two_way):
+                errors[CONF_TWO_WAY] = error
+            else:
+                # Either direction counts as the same pair: two pairs between the
+                # same calendars would copy each other's copies forever.
+                await self.async_set_unique_id("|".join(sorted((source, target))))
+                self._abort_if_unique_id_configured()
+                self._data = {CONF_SOURCE: source, CONF_TARGET: target}
+                self._options = {CONF_TWO_WAY: two_way}
+                return await self.async_step_what()
 
-    async def async_step_reauth_confirm(
-        self, user_input: dict[str, Any] | None = None
-    ) -> ConfigFlowResult:
-        if user_input is None:
-            return self.async_show_form(step_id="reauth_confirm")
-        return await self.async_step_user()
-
-    async def async_oauth_create_entry(self, data: dict[str, Any]) -> ConfigFlowResult:
-        """Called after each Google sign-in."""
-        side = self._side
-        token = data[CONF_TOKEN]
-        self._implementation = data["auth_implementation"]
-        api = GoogleCalendarApi(async_get_clientsession(self.hass), StaticTokenProvider(token))
-        try:
-            calendars = await api.async_list_calendars()
-        except GoogleCalendarError:
-            return self.async_abort(reason="cannot_connect")
-        writable = [cal for cal in calendars if cal.get("accessRole") in WRITABLE]
-        if not writable:
-            return self.async_abort(reason="no_calendars")
-        self._tokens[side] = token
-        self._calendars[side] = writable
-        if side == "a":
-            return await self.async_step_second_account()
-        return await self._async_accounts_done()
-
-    async def async_step_second_account(
-        self, user_input: dict[str, Any] | None = None
-    ) -> ConfigFlowResult:
-        return self.async_show_menu(
-            step_id="second_account", menu_options=["same_account", "other_account"]
+        schema = vol.Schema(
+            {
+                vol.Required(CONF_SOURCE): EntitySelector(EntitySelectorConfig(domain="calendar")),
+                vol.Required(CONF_TARGET): EntitySelector(
+                    EntitySelectorConfig(
+                        filter=[
+                            {
+                                "domain": "calendar",
+                                "supported_features": [
+                                    "calendar.CalendarEntityFeature.CREATE_EVENT"
+                                ],
+                            }
+                        ]
+                    )
+                ),
+                vol.Optional(CONF_TWO_WAY, default=False): BooleanSelector(),
+            }
+        )
+        return self.async_show_form(
+            step_id="user",
+            data_schema=self.add_suggested_values_to_schema(schema, user_input or {}),
+            errors=errors,
         )
 
-    async def async_step_same_account(
-        self, user_input: dict[str, Any] | None = None
-    ) -> ConfigFlowResult:
-        self._same_account = True
-        self._calendars["b"] = self._calendars["a"]
-        return await self._async_accounts_done()
+    async def async_step_what(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
+        if user_input is None:
+            return self.async_show_form(step_id="what", data_schema=_what_schema())
+        self._options.update(user_input)
+        if user_input[CONF_MODE] == MODE_SELECTED:
+            return await self.async_step_pick()
+        return self._create()
 
-    async def async_step_other_account(
-        self, user_input: dict[str, Any] | None = None
-    ) -> ConfigFlowResult:
-        self._side = "b"
-        return await self.async_step_auth()
+    async def async_step_pick(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
+        if user_input is not None:
+            self._options[CONF_PICKED] = user_input.get(CONF_PICKED, [])
+            return self._create()
+        choices = await async_pick_options(self.hass, self._data[CONF_SOURCE], self._options)
+        if not choices:
+            self._options[CONF_PICKED] = []
+            return self._create()
+        return self.async_show_form(step_id="pick", data_schema=_pick_schema(choices))
 
-    async def _async_accounts_done(self) -> ConfigFlowResult:
-        if self.source != SOURCE_REAUTH:
-            return await self.async_step_calendars()
-        entry = self._get_reauth_entry()
-        ids = {side: {cal["id"] for cal in self._calendars[side]} for side in ("a", "b")}
-        if (
-            entry.data[CONF_CALENDAR_A] not in ids["a"]
-            or entry.data[CONF_CALENDAR_B] not in ids["b"]
-        ):
-            return self.async_abort(reason="wrong_account")
-        data = {**entry.data, CONF_TOKEN: self._tokens["a"], CONF_SAME_ACCOUNT: self._same_account}
-        data.pop(CONF_TOKEN_B, None)
-        if not self._same_account:
-            data[CONF_TOKEN_B] = self._tokens["b"]
-        return self.async_update_reload_and_abort(entry, data=data)
+    def _create(self) -> ConfigFlowResult:
+        arrow = "↔" if self._options.get(CONF_TWO_WAY) else "→"
+        title = (
+            f"{calendar_name(self.hass, self._data[CONF_SOURCE])} {arrow} "
+            f"{calendar_name(self.hass, self._data[CONF_TARGET])}"
+        )
+        return self.async_create_entry(title=title, data=self._data, options=self._options)
 
-    def _options(self, side: str) -> list[SelectOptionDict]:
-        calendars = self._calendars[side]
-        email = next((cal["id"] for cal in calendars if cal.get("primary")), None)
-        options = []
-        for cal in sorted(calendars, key=lambda c: (not c.get("primary"), _calendar_name(c))):
-            name = _calendar_name(cal)
-            label = (
-                name if self._same_account or not email or name == email else f"{name} ({email})"
-            )
-            options.append(SelectOptionDict(value=cal["id"], label=label))
-        return options
 
-    async def async_step_calendars(
+class GCalSyncOptionsFlow(OptionsFlow):
+    """Tick events, or change the settings."""
+
+    async def async_step_init(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
+        return self.async_show_menu(step_id="init", menu_options=["pick", "settings"])
+
+    async def async_step_pick(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
+        options = dict(self.config_entry.options)
+        choices = await async_pick_options(self.hass, self.config_entry.data[CONF_SOURCE], options)
+        shown = {choice["value"] for choice in choices}
+        if user_input is not None:
+            # Keep ticks for events that aren't in the list right now.
+            kept = [key for key in options.get(CONF_PICKED, []) if key not in shown]
+            options[CONF_PICKED] = kept + list(user_input.get(CONF_PICKED, []))
+            return self.async_create_entry(data=options)
+        if not choices:
+            return self.async_abort(reason="no_events")
+        picked = [key for key in options.get(CONF_PICKED, []) if key in shown]
+        return self.async_show_form(
+            step_id="pick",
+            data_schema=self.add_suggested_values_to_schema(
+                _pick_schema(choices), {CONF_PICKED: picked}
+            ),
+        )
+
+    async def async_step_settings(
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
         errors: dict[str, str] = {}
         if user_input is not None:
-            cal_a, cal_b = user_input[CONF_CALENDAR_A], user_input[CONF_CALENDAR_B]
-            if cal_a == cal_b:
-                errors["base"] = "same_calendar"
+            source = self.config_entry.data[CONF_SOURCE]
+            if error := _two_way_error(self.hass, source, user_input.get(CONF_TWO_WAY, False)):
+                errors[CONF_TWO_WAY] = error
             else:
-                await self.async_set_unique_id("|".join(sorted((cal_a, cal_b))))
-                self._abort_if_unique_id_configured()
-                names = {
-                    side: {cal["id"]: _calendar_name(cal) for cal in self._calendars[side]}
-                    for side in ("a", "b")
-                }
-                self._data = {
-                    CONF_CALENDAR_A: cal_a,
-                    CONF_CALENDAR_B: cal_b,
-                    CONF_CALENDAR_A_NAME: names["a"][cal_a],
-                    CONF_CALENDAR_B_NAME: names["b"][cal_b],
-                }
-                return await self.async_step_filters()
-
-        def dropdown(side: str) -> SelectSelector:
-            return SelectSelector(
-                SelectSelectorConfig(options=self._options(side), mode=SelectSelectorMode.DROPDOWN)
-            )
-
+                return self.async_create_entry(data={**self.config_entry.options, **user_input})
+        schema = vol.Schema(
+            {
+                vol.Optional(CONF_TWO_WAY, default=False): BooleanSelector(),
+                **_what_schema().schema,
+                vol.Optional(CONF_POLL_MINUTES, default=DEFAULT_POLL_MINUTES): NumberSelector(
+                    NumberSelectorConfig(
+                        min=1,
+                        max=60,
+                        step=1,
+                        mode=NumberSelectorMode.BOX,
+                        unit_of_measurement="min",
+                    )
+                ),
+            }
+        )
         return self.async_show_form(
-            step_id="calendars",
-            data_schema=vol.Schema(
-                {
-                    vol.Required(CONF_CALENDAR_A): dropdown("a"),
-                    vol.Required(CONF_CALENDAR_B): dropdown("b"),
-                }
+            step_id="settings",
+            data_schema=self.add_suggested_values_to_schema(
+                schema, user_input or dict(self.config_entry.options)
             ),
             errors=errors,
-        )
-
-    async def async_step_filters(
-        self, user_input: dict[str, Any] | None = None
-    ) -> ConfigFlowResult:
-        if user_input is None:
-            return self.async_show_form(step_id="filters", data_schema=_filter_schema(False))
-        data = {
-            "auth_implementation": self._implementation,
-            CONF_TOKEN: self._tokens["a"],
-            CONF_SAME_ACCOUNT: self._same_account,
-            CONF_WEBHOOK_ID: webhook.async_generate_id(),
-            **self._data,
-        }
-        if not self._same_account:
-            data[CONF_TOKEN_B] = self._tokens["b"]
-        title = f"{self._data[CONF_CALENDAR_A_NAME]} ↔ {self._data[CONF_CALENDAR_B_NAME]}"
-        return self.async_create_entry(title=title, data=data, options=user_input)
-
-
-class GCalSyncOptionsFlow(OptionsFlow):
-    """Change filters and the fallback polling interval."""
-
-    async def async_step_init(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
-        if user_input is not None:
-            return self.async_create_entry(data=user_input)
-        return self.async_show_form(
-            step_id="init",
-            data_schema=self.add_suggested_values_to_schema(
-                _filter_schema(True), self.config_entry.options
-            ),
         )
