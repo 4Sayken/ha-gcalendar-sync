@@ -157,8 +157,14 @@ class GCalSyncConfigFlow(ConfigFlow, domain=DOMAIN):
                 vol.Required(CONF_SOURCE): EntitySelector(EntitySelectorConfig(domain="calendar")),
                 vol.Required(CONF_TARGET): EntitySelector(
                     EntitySelectorConfig(
-                        domain="calendar",
-                        supported_features=["calendar.CalendarEntityFeature.CREATE_EVENT"],
+                        filter=[
+                            {
+                                "domain": "calendar",
+                                "supported_features": [
+                                    "calendar.CalendarEntityFeature.CREATE_EVENT"
+                                ],
+                            }
+                        ]
                     )
                 ),
                 vol.Optional(CONF_TWO_WAY, default=False): BooleanSelector(),
